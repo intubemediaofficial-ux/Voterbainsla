@@ -15,13 +15,14 @@ const app = express();
 const PORT = Number(process.env.PORT || 3580);
 const uploadDir = path.join(__dirname, 'uploads');
 fs.mkdirSync(uploadDir, { recursive: true });
+const MIME_EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf' };
 const upload = multer({
   storage: multer.diskStorage({
     destination: uploadDir,
-    filename: (_req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(5).toString('hex')}${path.extname(file.originalname).toLowerCase() || '.jpg'}`)
+    filename: (_req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(5).toString('hex')}${MIME_EXT[file.mimetype] || '.jpg'}`)
   }),
   limits: { fileSize: 80 * 1024 * 1024, files: 100 },
-  fileFilter: (_req, file, cb) => cb(null, /^(image\/(jpeg|png|webp)|application\/pdf)$/.test(file.mimetype))
+  fileFilter: (_req, file, cb) => cb(null, Boolean(MIME_EXT[file.mimetype]))
 });
 
 // Only admins can upload rolls or see the upload queue and GP requests. Each admin (ADMIN_EMAILS, comma separated) logs in with
@@ -152,7 +153,11 @@ function slipStats(area) {
   return { total: seen.size, given, wards };
 }
 
+const slipHits = new Map(), searchHits = new Map(), wardHits = new Map(), sourceHits = new Map();
+const tries = (map, req, max, ms) => { const t = (map.get(req.ip) || []).filter(x => Date.now() - x < ms); if (t.length >= max) return false; map.set(req.ip, [...t, Date.now()]); return true; };
+
 app.post('/api/slip', (req, res) => {
+  if (!tries(slipHits, req, 60, 60e3)) return res.status(429).json({ error: 'Too many requests. Wait a moment.' });
   const v = db.prepare('SELECT v.page_id, v.serial_no, v.voter_id, p.area FROM voters v JOIN pages p ON p.id=v.page_id WHERE v.id=?').get(Number(req.body && req.body.id));
   if (!v) return res.status(404).json({ error: 'Voter not found' });
   const k = slipKey(v), given = !!req.body.given, by = String(req.body.by || '').trim().slice(0, 40) || null;
@@ -164,6 +169,7 @@ app.post('/api/slip', (req, res) => {
 });
 
 app.get('/api/ward/:ward', (req, res) => {
+  if (!tries(wardHits, req, 60, 60e3)) return res.status(429).json({ error: 'Too many requests. Wait a moment.' });
   const ward = String(req.params.ward).trim(), area = areaOf(req);
   const rows = areaRows(area).filter(v => v.ward_no === ward).map(v => ({ ...v, score: 0 })).sort(order);
   res.json({ ward, count: rows.length, results: rows.map(withSlip()) });
@@ -200,6 +206,7 @@ function nameRelative(voters, nq, rq) {
 }
 
 app.get('/api/search', (req, res) => {
+  if (!tries(searchHits, req, 90, 60e3)) return res.status(429).json({ error: 'Too many requests. Wait a moment.' });
   const q = String(req.query.q || '').trim().slice(0, 120);
   const rel = String(req.query.rel || '').trim().slice(0, 120);
   const ward = String(req.query.ward || '').trim(), area = areaOf(req);
@@ -240,6 +247,7 @@ app.get('/api/search', (req, res) => {
 });
 
 app.get('/api/source/:id', (req, res) => {
+  if (!tries(sourceHits, req, 30, 60e3)) return res.status(429).json({ error: 'Too many requests. Wait a moment.' });
   const row = db.prepare('SELECT p.stored_file FROM voters v JOIN pages p ON p.id=v.page_id WHERE v.id=?').get(Number(req.params.id));
   if (!row) return res.sendStatus(404);
   const file = path.join(uploadDir, path.basename(row.stored_file));
@@ -255,7 +263,6 @@ app.get('/api/source/:id', (req, res) => {
 });
 
 app.get('/api/admin', (req, res) => res.json({ admin: isAdmin(req) }));
-const tries = (map, req, max, ms) => { const t = (map.get(req.ip) || []).filter(x => Date.now() - x < ms); if (t.length >= max) return false; map.set(req.ip, [...t, Date.now()]); return true; };
 const setAdminCookie = (res, email) => res.setHeader('Set-Cookie', `adm=${Buffer.from(email).toString('base64url')}.${adminToken(email)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${180 * 86400}`);
 const bodyStr = (req, k) => String((req.body && req.body[k]) || '').trim();
 const logins = new Map();
@@ -285,11 +292,11 @@ const otps = new Map();
 const otpAsks = new Map(), otpChecks = new Map();
 app.post('/api/admin/otp', async (req, res) => {
   if (!ADMIN_PASSWORD) return res.status(503).json({ error: 'Admin login is not set up on this server.' });
+  if (!tries(otpAsks, req, 5, 3600e3)) return res.status(429).json({ error: 'Too many codes asked. Try again in 1 hour.' });
   const email = adminEmail(bodyStr(req, 'email'));
   if (!email) return res.status(403).json({ error: 'This email is not an admin email.' });
   const old = otps.get(email);
   if (old && Date.now() - old.sent < 60e3) return res.status(429).json({ error: 'Wait 1 minute before asking for a new code.' });
-  if (!tries(otpAsks, req, 5, 3600e3)) return res.status(429).json({ error: 'Too many codes asked. Try again in 1 hour.' });
   const code = String(crypto.randomInt(100000, 1000000));
   otps.set(email, { hash: crypto.createHash('sha256').update(code).digest('hex'), exp: Date.now() + 10 * 60e3, sent: Date.now(), tries: 0 });
   const sent = await sendMail(email, `Voter Search admin code: ${code}`,
@@ -344,9 +351,20 @@ app.get('/api/jobs', adminOnly, (_req, res) => {
 
 app.post('/api/jobs/:id/retry', adminOnly, (req, res) => res.json({ ok: retryJob(Number(req.params.id)) }));
 
+setInterval(() => {
+  const now = Date.now();
+  for (const [m, ms] of [[slipHits, 60e3], [searchHits, 60e3], [wardHits, 60e3], [sourceHits, 60e3], [logins, 15 * 60e3], [otpAsks, 3600e3], [otpChecks, 3600e3], [asked, 3600e3]]) {
+    for (const [k, list] of m) {
+      const fresh = list.filter(x => now - x < ms);
+      if (fresh.length) m.set(k, fresh); else m.delete(k);
+    }
+  }
+}, 10 * 60e3).unref();
+
 app.use((err, _req, res, _next) => {
   console.error(err);
-  res.status(400).json({ error: err.message || 'Request failed' });
+  const safe = err && (err.name === 'MulterError' || err.type === 'entity.too.large' || err.type === 'entity.parse.failed');
+  res.status(400).json({ error: safe ? err.message : 'Request failed' });
 });
 startQueue();
 app.listen(PORT, '127.0.0.1', () => console.log(`Voter Search listening on http://127.0.0.1:${PORT}`));
