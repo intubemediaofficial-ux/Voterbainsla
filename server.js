@@ -45,7 +45,7 @@ const checkPassword = async (email, pw) => {
 };
 const adminToken = email => ADMIN_PASSWORD && adminEmail(email)
   ? crypto.createHmac('sha256', ADMIN_PASSWORD).update(`voter-admin:${email}:${setting(pwKey(email))}`).digest('hex') : '';
-const same = (a, b) => a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const isLocal = req => /^(::1|127\.0\.0\.1|::ffff:127\.0\.0\.1)$/.test(req.socket.remoteAddress || '') && !req.headers['x-forwarded-for'];
 const isAdmin = req => {
   if (!ADMIN_PASSWORD) return false;
@@ -207,7 +207,8 @@ function nameRelative(voters, nq, rq) {
 
 app.get('/api/search', (req, res) => {
   if (!tries(searchHits, req, 90, 60e3)) return res.status(429).json({ error: 'Too many requests. Wait a moment.' });
-  const q = String(req.query.q || '').trim().slice(0, 120);
+  const latin = s => String(s || '').replace(/[०-९]/g, d => d.charCodeAt(0) - 0x966);
+  const q = latin(String(req.query.q || '').trim().slice(0, 120));
   const rel = String(req.query.rel || '').trim().slice(0, 120);
   const ward = String(req.query.ward || '').trim(), area = areaOf(req);
   const voters = () => areaRows(area).filter(v => !ward || v.ward_no === ward);
@@ -224,12 +225,14 @@ app.get('/api/search', (req, res) => {
   }
   if (q.length < 2) return res.json({ query: q, results: [] });
   if (/^\d+$/.test(q)) {
-    const rows = voters().filter(v => v.serial_no === q || v.house_no === q).map(v => ({ ...v, score: v.serial_no === q ? 100 : 50 }));
+    const rows = voters().filter(v => latin(v.serial_no) === q || latin(v.house_no) === q).map(v => ({ ...v, score: latin(v.serial_no) === q ? 100 : 50 }));
     return send({}, rows.sort(order).slice(0, 80));
   }
-  if (/\d/.test(q) && /^[a-z0-9]+$/i.test(q)) {
-    const id = q.toUpperCase();
-    const rows = voters().filter(v => (v.voter_id || '').toUpperCase().includes(id)).map(v => ({ ...v, score: 100 }));
+  // Voter IDs come as ABC1234567 or in the old RJ/12/345/678901 form.
+  const idKey = s => latin(s).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (/\d/.test(q) && (/^[a-z0-9]+$/i.test(q) || /^[a-z]{2,4}[\s\/-]*\d[\d\s\/-]*$/i.test(q))) {
+    const id = idKey(q);
+    const rows = voters().filter(v => idKey(v.voter_id).includes(id)).map(v => ({ ...v, score: 100 }));
     return send({}, rows.sort(order).slice(0, 80));
   }
   const parts = q.split(/\s*[-\u2013\u2014\/]+\s*/).filter(Boolean);
