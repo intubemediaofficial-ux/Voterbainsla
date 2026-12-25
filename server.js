@@ -294,7 +294,7 @@ app.post('/api/admin/otp', async (req, res) => {
   if (!ADMIN_PASSWORD) return res.status(503).json({ error: 'Admin login is not set up on this server.' });
   if (!tries(otpAsks, req, 5, 3600e3)) return res.status(429).json({ error: 'Too many codes asked. Try again in 1 hour.' });
   const email = adminEmail(bodyStr(req, 'email'));
-  if (!email) return res.status(403).json({ error: 'This email is not an admin email.' });
+  if (!email) return res.json({ ok: true });
   const old = otps.get(email);
   if (old && Date.now() - old.sent < 60e3) return res.status(429).json({ error: 'Wait 1 minute before asking for a new code.' });
   const code = String(crypto.randomInt(100000, 1000000));
